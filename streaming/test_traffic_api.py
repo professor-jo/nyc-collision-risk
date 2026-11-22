@@ -48,6 +48,7 @@ print("\nNormalized traffic events:")
 for record in records:
     event = normalize_traffic(record)
 
+
     print(json.dumps(event, indent=2))
 
     assert event["event_type"] == "traffic"

@@ -1,5 +1,5 @@
 '''
-This script tests the weather side of the streaming pipeline using the
+This script tests the weather data side of the streaming pipeline using the
 free Open-Meteo API (no API key needed).
 
 1. Fetches the current weather for Manhattan: temperature, precipitation,

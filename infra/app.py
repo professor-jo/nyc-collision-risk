@@ -9,6 +9,9 @@ import os
 import aws_cdk as cdk
 
 from infra.infra_stack import InfraStack
+from infra.streaming_stack import StreamingStack
+
+
 
 
 app = cdk.App()
@@ -29,5 +32,14 @@ InfraStack(app, "InfraStack",
 
     # For more information, see https://docs.aws.amazon.com/cdk/latest/guide/environments.html
     )
+
+StreamingStack(
+    app,
+    "StreamingStack",
+    env=cdk.Environment(
+        account=os.getenv("CDK_DEFAULT_ACCOUNT"),
+        region=os.getenv("CDK_DEFAULT_REGION"),
+    ),
+)
 
 app.synth()
