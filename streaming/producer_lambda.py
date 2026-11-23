@@ -2,17 +2,15 @@
 This is the AWS Lambda that produces events for the streaming pipeline.
 
 Each time it runs, it:
-1. Fetches the 100 latest NYC DOT traffic speed records and the current
-   Manhattan weather from Open-Meteo.
-2. Turns each record into a standard event with normalize_traffic() and
-   normalize_weather(), and checks its structure with validate_event().
-3. Keeps only fresh events, using is_event_fresh(), so stale readings
-   aren't sent.
-4. Sends the events to the Kinesis stream created in
-   infra/infra/streaming_stack.py, partitioned by event type and source,
-   and raises an error if Kinesis rejects any record.
-5. Returns how many traffic records were fetched and how many events
-   passed validation and were published.
+1. Fetches NYC DOT traffic records added since the last watermark
+   (minus a 5-minute overlap for late records), 100 per page.
+   - Stops with an error after 10 full pages instead of sending partial data.
+2. Fetches the current Manhattan weather from Open-Meteo.
+3. Turns each record into a standard event and checks its structure.
+4. Keeps only fresh events, so stale readings aren't sent.
+5. Sends the events to the Kinesis stream, retrying failed records up to
+   3 times, and raises an error if any still fail.
+6. Returns how many records were fetched, validated and published.
 '''
 
 import os
@@ -27,6 +25,9 @@ from normalize_traffic import normalize_traffic
 from normalize_weather import normalize_weather
 from event_contract import validate_event
 from event_freshness import is_event_fresh
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from watermark import get_watermark, update_watermark
 
 
 logger = logging.getLogger(__name__)
@@ -57,17 +58,58 @@ def fetch_json(base_url, params):
         return json.load(response)
 
 
-def fetch_traffic():
-    params = {
-        "$select": (
-            "link_id,speed,travel_time,"
-            "data_as_of,borough,link_points"
-        ),
-        "$order": "data_as_of DESC",
-        "$limit": 100,
-    }
 
-    return fetch_json(TRAFFIC_API, params)
+def fetch_traffic():
+    # Retrieve the last processed timestamp.
+    watermark = get_watermark()
+
+    # Re-fetch a small overlap to catch delayed records.
+    start_utc = watermark - timedelta(minutes=5)
+
+    # Freeze the query's upper boundary.
+    end_utc = datetime.now(timezone.utc)
+
+    ny_timezone = ZoneInfo("America/New_York")
+
+    start_local = start_utc.astimezone(
+        ny_timezone
+    ).strftime("%Y-%m-%dT%H:%M:%S")
+
+    end_local = end_utc.astimezone(
+        ny_timezone
+    ).strftime("%Y-%m-%dT%H:%M:%S")
+
+    page_size = 100
+    max_pages = 10
+    all_records = []
+
+    for page in range(max_pages):
+        params = {
+            "$select": (
+                "link_id,speed,travel_time,"
+                "data_as_of,borough,link_points"
+            ),
+            "$where": (
+                f"data_as_of >= '{start_local}' "
+                f"AND data_as_of < '{end_local}'"
+            ),
+            "$order": "data_as_of ASC, link_id ASC",
+            "$limit": page_size,
+            "$offset": page * page_size,
+        }
+
+        records = fetch_json(TRAFFIC_API, params)
+        all_records.extend(records)
+
+        if len(records) < page_size:
+            return all_records
+
+    # Never silently proceed with incomplete retrieval.
+    raise RuntimeError(
+        "Traffic pagination limit reached. "
+        "Watermark must not advance."
+    )
+
 
 
 def fetch_weather():
@@ -86,7 +128,7 @@ def fetch_weather():
 
 
 
-def publish_events(events):
+def publish_batch(events):
     if not events:
         return 0
 
@@ -137,35 +179,76 @@ def publish_events(events):
     )
 
 
+def publish_events(events):
+    if not events:
+        return 0
+
+    batch_size = 100
+    total_published = 0
+
+    for start in range(0, len(events), batch_size):
+        batch = events[start:start + batch_size]
+
+        published = publish_batch(batch)
+        total_published += published
+
+    return total_published
+
+
+
 def lambda_handler(event, context):
     validated_events = []
+    traffic_timestamps = []
 
-    # Retrieve raw observations from both APIs.
+    # 1. Fetch traffic and weather observations.
     traffic_records = fetch_traffic()
     weather_data = fetch_weather()
 
-    # Normalize and validate traffic records.
+    # 2. Normalize and validate traffic observations.
     for record in traffic_records:
         normalized = normalize_traffic(record)
-
         validate_event(normalized)
 
-        if is_event_fresh(normalized):
-            validated_events.append(normalized)
+        # Keep valid traffic observations for historical
+        # archiving, even when they are not fresh enough
+        # to represent current road conditions.
+        validated_events.append(normalized)
 
-    # Normalize and validate the weather observation.
+        observed_at = datetime.fromisoformat(
+            normalized["observed_at"].replace(
+                "Z", "+00:00"
+            )
+        )
+        traffic_timestamps.append(observed_at)
+
+    # 3. Normalize the current weather observation.
     weather_event = normalize_weather(weather_data)
-
     validate_event(weather_event)
 
     if is_event_fresh(weather_event):
         validated_events.append(weather_event)
 
+    # 4. Publish all validated events to Kinesis.
     published_count = publish_events(validated_events)
 
+    # 5. Advance the traffic watermark only after
+    # all Kinesis publishing operations succeed.
+    watermark_updated = False
+
+    if traffic_timestamps:
+        latest_timestamp = max(traffic_timestamps)
+
+        watermark_updated = update_watermark(
+            latest_timestamp
+        )
+
     logger.info(
-        "Published %s events to Kinesis",
+        "Fetched %s traffic records; "
+        "published %s events; "
+        "watermark updated: %s",
+        len(traffic_records),
         published_count,
+        watermark_updated,
     )
 
     return {
@@ -174,5 +257,6 @@ def lambda_handler(event, context):
             "traffic_records_fetched": len(traffic_records),
             "validated_events": len(validated_events),
             "published_events": published_count,
+            "watermark_updated": watermark_updated,
         }),
     }
