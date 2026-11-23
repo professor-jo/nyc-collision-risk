@@ -8,30 +8,53 @@ What it does:
    - Runs producer_lambda.lambda_handler on Python 3.12.
    - 90-second timeout, 256 MB memory.
    - Gets the stream name via the KINESIS_STREAM_NAME env variable.
+   - No automatic retries: the next scheduled run replaces a failed one.
 3. Lets the producer Lambda write records to the stream.
-4. Adds an EventBridge rule that runs the producer lambda every 5 minutes.
-   - Created DISABLED, so nothing runs until it's turned on on purpose.
-5. Creates a DynamoDB table that stores the producer's watermark
-   (how far it has already polled), keyed by source_id.
-   - Pay-per-request billing, so it costs almost nothing when idle.
-   - RETAINED if the stack is deleted, so polling progress isn't lost.
-6. Lets the producer Lambda read/update the table and passes it the
-   table name via the WATERMARK_TABLE env variable.
+4. Adds an EventBridge rule that runs the producer every 5 minutes.
+   - Off by default. Turn it on with:
+     cdk deploy StreamingStack -c producer_schedule_enabled=true
 '''
 
+from pathlib import Path
+
 from aws_cdk import (
-    Stack,
-    aws_kinesis as kinesis,
     Duration,
     RemovalPolicy,
-    aws_lambda as lambda_,
-    aws_logs as logs,
+    Stack,
     aws_events as events,
     aws_events_targets as targets,
-    aws_dynamodb as dynamodb,
+    aws_kinesis as kinesis,
+    aws_lambda as lambda_,
 )
 from constructs import Construct
-from pathlib import Path
+
+
+# The streaming/ folder holds the producer code.
+STREAMING_DIR = Path(__file__).resolve().parents[2] / "streaming"
+
+PRODUCER_SCHEDULE_MINUTES = 5
+
+
+def schedule_enabled_from_context(value):
+    # CDK context from -c arrives as a string; cdk.json may give a bool.
+    if value is None:
+        return False
+
+    if isinstance(value, bool):
+        return value
+
+    text = str(value).strip().lower()
+
+    if text in ("true", "1", "yes"):
+        return True
+
+    if text in ("false", "0", "no", ""):
+        return False
+
+    raise ValueError(
+        "producer_schedule_enabled must be true or false, "
+        f"got {value!r}"
+    )
 
 
 class StreamingStack(Stack):
@@ -43,6 +66,10 @@ class StreamingStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
+        schedule_enabled = schedule_enabled_from_context(
+            self.node.try_get_context("producer_schedule_enabled")
+        )
+
         self.traffic_weather_stream = kinesis.Stream(
             self,
             "TrafficWeatherStream",
@@ -51,28 +78,22 @@ class StreamingStack(Stack):
             retention_period=Duration.hours(24),
             removal_policy=RemovalPolicy.DESTROY,
         )
-        # Locate the streaming/ folder from this CDK file.
-        STREAMING_DIR = (
-            Path(__file__).resolve().parents[2] / "streaming"
-        )
 
-        # Deploy the existing producer code to AWS Lambda.
+        # Deploy the producer code to AWS Lambda.
         self.producer_lambda = lambda_.Function(
             self,
             "TrafficWeatherProducer",
-
             runtime=lambda_.Runtime.PYTHON_3_12,
-
             handler="producer_lambda.lambda_handler",
-
             code=lambda_.Code.from_asset(
-                str(STREAMING_DIR)
+                str(STREAMING_DIR),
+                # Ship only runtime code, not test scripts or caches.
+                exclude=["test_*.py", "__pycache__", "*.json"],
             ),
-
             timeout=Duration.seconds(90),
-
             memory_size=256,
-
+            # A retried poll would only re-send the same readings late.
+            retry_attempts=0,
             environment={
                 "KINESIS_STREAM_NAME":
                     self.traffic_weather_stream.stream_name,
@@ -80,60 +101,22 @@ class StreamingStack(Stack):
         )
 
         # Allow the producer to publish records to Kinesis.
-        self.traffic_weather_stream.grant_write(
-            self.producer_lambda
-        )
+        self.traffic_weather_stream.grant_write(self.producer_lambda)
 
-        # Schedule the Producer Lambda every 5 minutes.
+        # Run the producer every 5 minutes (off unless enabled).
         self.producer_schedule = events.Rule(
             self,
             "TrafficWeatherProducerSchedule",
-
             schedule=events.Schedule.rate(
-                Duration.minutes(5)
+                Duration.minutes(PRODUCER_SCHEDULE_MINUTES)
             ),
-
-            # Keep disabled until we verify production safeguards.
-            enabled=False,
-
+            enabled=schedule_enabled,
             description=(
-                "Poll NYC traffic and weather APIs "
-                "every 5 minutes"
+                "Poll NYC traffic and weather APIs every "
+                f"{PRODUCER_SCHEDULE_MINUTES} minutes"
             ),
         )
 
-        # Set the Producer Lambda as the schedule target.
         self.producer_schedule.add_target(
             targets.LambdaFunction(self.producer_lambda)
         )
-
-
-        # Store incremental polling progress for P5.
-        self.watermark_table = dynamodb.Table(
-            self,
-            "TrafficWatermarkTable",
-
-            partition_key=dynamodb.Attribute(
-                name="source_id",
-                type=dynamodb.AttributeType.STRING,
-            ),
-
-            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-
-            # Preserve polling progress if the stack is deleted.
-            removal_policy=RemovalPolicy.RETAIN,
-        )
-
-        # Permit the producer to read and update its watermark.
-        self.watermark_table.grant_read_write_data(
-            self.producer_lambda
-        )
-
-        # Pass the table name into the Lambda environment.
-        self.producer_lambda.add_environment(
-            "WATERMARK_TABLE",
-            self.watermark_table.table_name,
-        )
-
-
-

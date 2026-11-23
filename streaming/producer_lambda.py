@@ -1,53 +1,57 @@
 '''
 This is the AWS Lambda that produces events for the streaming pipeline.
+It only collects and forwards data; it keeps no state between runs.
 
-Each time it runs, it:
-1. Fetches NYC DOT traffic records added since the last watermark
-   (minus a 5-minute overlap for late records), 100 per page.
-   - Stops with an error after 10 full pages instead of sending partial data.
+Each time it runs (every 5 minutes once the EventBridge rule is on), it:
+1. Fetches the latest NYC DOT traffic speed readings (newest first).
 2. Fetches the current Manhattan weather from Open-Meteo.
+   - If one source fails, the other is still published.
 3. Turns each record into a standard event and checks its structure.
-4. Keeps only fresh events, so stale readings aren't sent.
-5. Sends the events to the Kinesis stream, retrying failed records up to
-   3 times, and raises an error if any still fail.
-6. Returns how many records were fetched, validated and published.
+   - A single bad record is skipped and counted, not fatal.
+   - Weather is sent only if it's fresh; traffic is always sent, and
+     consumers use observed_at to decide what is "live".
+4. Sends the events to Kinesis in batches of up to 500, retrying failed
+   records up to 3 times.
+5. Returns how many events were fetched, skipped and published.
+
+Runs can overlap or re-send the same readings. That's fine: every event
+has a deterministic event_id, and duplicates are removed downstream (step 6).
 '''
 
-import os
-import boto3
 import json
-import time
 import logging
+import os
+import time
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from normalize_traffic import normalize_traffic
-from normalize_weather import normalize_weather
+import boto3
+
 from event_contract import validate_event
 from event_freshness import is_event_fresh
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
-from watermark import get_watermark, update_watermark
+from normalize_traffic import normalize_traffic
+from normalize_weather import normalize_weather
 
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-TRAFFIC_API = (
-    "https://data.cityofnewyork.us/"
-    "resource/i4gi-tjb9.json"
-)
-
+TRAFFIC_API = "https://data.cityofnewyork.us/resource/i4gi-tjb9.json"
 WEATHER_API = "https://api.open-meteo.com/v1/forecast"
 
+# Enough for one full city-wide snapshot of road links.
+TRAFFIC_LIMIT = 500
+
+# Kinesis PutRecords accepts at most 500 records per call.
+KINESIS_BATCH_SIZE = 500
+MAX_PUBLISH_ATTEMPTS = 3
+
 KINESIS_STREAM_NAME = os.environ.get(
-    "KINESIS_STREAM_NAME",
-    "nyc-collision-traffic-weather"
+    "KINESIS_STREAM_NAME", "nyc-collision-traffic-weather"
 )
 
 kinesis_client = boto3.client(
-    "kinesis",
-    region_name=os.environ.get("AWS_REGION", "us-east-1")
+    "kinesis", region_name=os.environ.get("AWS_REGION", "us-east-1")
 )
 
 
@@ -58,58 +62,17 @@ def fetch_json(base_url, params):
         return json.load(response)
 
 
-
 def fetch_traffic():
-    # Retrieve the last processed timestamp.
-    watermark = get_watermark()
+    # Newest readings first; overlap with the last run is removed downstream.
+    params = {
+        "$select": (
+            "link_id,speed,travel_time,data_as_of,borough,link_points"
+        ),
+        "$order": "data_as_of DESC",
+        "$limit": TRAFFIC_LIMIT,
+    }
 
-    # Re-fetch a small overlap to catch delayed records.
-    start_utc = watermark - timedelta(minutes=5)
-
-    # Freeze the query's upper boundary.
-    end_utc = datetime.now(timezone.utc)
-
-    ny_timezone = ZoneInfo("America/New_York")
-
-    start_local = start_utc.astimezone(
-        ny_timezone
-    ).strftime("%Y-%m-%dT%H:%M:%S")
-
-    end_local = end_utc.astimezone(
-        ny_timezone
-    ).strftime("%Y-%m-%dT%H:%M:%S")
-
-    page_size = 100
-    max_pages = 10
-    all_records = []
-
-    for page in range(max_pages):
-        params = {
-            "$select": (
-                "link_id,speed,travel_time,"
-                "data_as_of,borough,link_points"
-            ),
-            "$where": (
-                f"data_as_of >= '{start_local}' "
-                f"AND data_as_of < '{end_local}'"
-            ),
-            "$order": "data_as_of ASC, link_id ASC",
-            "$limit": page_size,
-            "$offset": page * page_size,
-        }
-
-        records = fetch_json(TRAFFIC_API, params)
-        all_records.extend(records)
-
-        if len(records) < page_size:
-            return all_records
-
-    # Never silently proceed with incomplete retrieval.
-    raise RuntimeError(
-        "Traffic pagination limit reached. "
-        "Watermark must not advance."
-    )
-
+    return fetch_json(TRAFFIC_API, params)
 
 
 def fetch_weather():
@@ -117,8 +80,7 @@ def fetch_weather():
         "latitude": 40.7831,
         "longitude": -73.9712,
         "current": (
-            "temperature_2m,precipitation,rain,"
-            "wind_speed_10m,weather_code"
+            "temperature_2m,precipitation,rain,wind_speed_10m,weather_code"
         ),
         "timezone": "UTC",
     }
@@ -126,137 +88,128 @@ def fetch_weather():
     return fetch_json(WEATHER_API, params)
 
 
+def build_traffic_events(records):
+    # Normalize and validate each reading; skip the bad ones.
+    events = []
+    skipped = 0
+
+    for record in records:
+        try:
+            event = normalize_traffic(record)
+            validate_event(event)
+        except (KeyError, TypeError, ValueError) as error:
+            skipped += 1
+            logger.warning("Skipping traffic record: %s", error)
+            continue
+
+        events.append(event)
+
+    return events, skipped
+
+
+def build_weather_events(weather_data):
+    # Only current weather is useful to a live dashboard.
+    event = normalize_weather(weather_data)
+    validate_event(event)
+
+    if not is_event_fresh(event):
+        logger.warning("Weather reading is stale; not publishing it")
+        return []
+
+    return [event]
 
 
 def publish_batch(events):
-    if not events:
-        return 0
-
     records = [
         {
             "Data": json.dumps(event).encode("utf-8"),
-            "PartitionKey": (
-                f"{event['event_type']}|{event['source']}"
-            ),
+            "PartitionKey": f"{event['event_type']}|{event['source']}",
         }
         for event in events
     ]
 
     pending = records
-    max_attempts = 3
 
-    for attempt in range(max_attempts):
+    for attempt in range(MAX_PUBLISH_ATTEMPTS):
         response = kinesis_client.put_records(
             StreamName=KINESIS_STREAM_NAME,
             Records=pending,
         )
 
-        failed = []
+        # Kinesis can accept some records and reject others.
+        pending = [
+            record
+            for record, result in zip(pending, response["Records"])
+            if "ErrorCode" in result
+        ]
 
-        for record, result in zip(
-            pending, response["Records"]
-        ):
-            if "ErrorCode" in result:
-                failed.append(record)
-
-        if not failed:
+        if not pending:
             return len(records)
 
-        pending = failed
-
         logger.warning(
-            "Attempt %s: %s records failed",
-            attempt + 1,
-            len(pending),
+            "Attempt %s: %s records failed", attempt + 1, len(pending)
         )
 
-        if attempt < max_attempts - 1:
+        if attempt < MAX_PUBLISH_ATTEMPTS - 1:
             time.sleep(2 ** attempt)
 
     raise RuntimeError(
         f"Failed to publish {len(pending)} records "
-        "after 3 attempts"
+        f"after {MAX_PUBLISH_ATTEMPTS} attempts"
     )
 
 
 def publish_events(events):
-    if not events:
-        return 0
-
-    batch_size = 100
     total_published = 0
 
-    for start in range(0, len(events), batch_size):
-        batch = events[start:start + batch_size]
-
-        published = publish_batch(batch)
-        total_published += published
+    for start in range(0, len(events), KINESIS_BATCH_SIZE):
+        batch = events[start:start + KINESIS_BATCH_SIZE]
+        total_published += publish_batch(batch)
 
     return total_published
 
 
-
 def lambda_handler(event, context):
-    validated_events = []
-    traffic_timestamps = []
+    events = []
+    traffic_skipped = 0
+    failed_sources = []
 
-    # 1. Fetch traffic and weather observations.
-    traffic_records = fetch_traffic()
-    weather_data = fetch_weather()
-
-    # 2. Normalize and validate traffic observations.
-    for record in traffic_records:
-        normalized = normalize_traffic(record)
-        validate_event(normalized)
-
-        # Keep valid traffic observations for historical
-        # archiving, even when they are not fresh enough
-        # to represent current road conditions.
-        validated_events.append(normalized)
-
-        observed_at = datetime.fromisoformat(
-            normalized["observed_at"].replace(
-                "Z", "+00:00"
-            )
+    # 1. Traffic: a feed outage shouldn't stop weather from flowing.
+    try:
+        traffic_events, traffic_skipped = build_traffic_events(
+            fetch_traffic()
         )
-        traffic_timestamps.append(observed_at)
+        events.extend(traffic_events)
+    except Exception:
+        logger.exception("Traffic fetch failed")
+        failed_sources.append("traffic")
 
-    # 3. Normalize the current weather observation.
-    weather_event = normalize_weather(weather_data)
-    validate_event(weather_event)
+    # 2. Weather: same rule the other way around.
+    try:
+        events.extend(build_weather_events(fetch_weather()))
+    except Exception:
+        logger.exception("Weather fetch failed")
+        failed_sources.append("weather")
 
-    if is_event_fresh(weather_event):
-        validated_events.append(weather_event)
+    # Nothing to do if both sources are down; fail so CloudWatch shows it.
+    if len(failed_sources) == 2:
+        raise RuntimeError("Both traffic and weather fetches failed")
 
-    # 4. Publish all validated events to Kinesis.
-    published_count = publish_events(validated_events)
+    # 3. Publish everything to Kinesis.
+    published = publish_events(events)
 
-    # 5. Advance the traffic watermark only after
-    # all Kinesis publishing operations succeed.
-    watermark_updated = False
-
-    if traffic_timestamps:
-        latest_timestamp = max(traffic_timestamps)
-
-        watermark_updated = update_watermark(
-            latest_timestamp
-        )
-
-    logger.info(
-        "Fetched %s traffic records; "
-        "published %s events; "
-        "watermark updated: %s",
-        len(traffic_records),
-        published_count,
-        watermark_updated,
-    )
-
-    return {
-        "statusCode": 200,
-        "body": json.dumps({
-            "traffic_records_fetched": len(traffic_records),
-            "validated_events": len(validated_events),
-            "published_events": published_count,
-            "watermark_updated": watermark_updated,
-        }),
+    summary = {
+        "traffic_events": sum(
+            1 for e in events if e["event_type"] == "traffic"
+        ),
+        "weather_events": sum(
+            1 for e in events if e["event_type"] == "weather"
+        ),
+        "traffic_skipped": traffic_skipped,
+        "published_events": published,
+        "failed_sources": failed_sources,
     }
+
+    logger.info("Producer run: %s", json.dumps(summary))
+
+    return {"statusCode": 200, "body": json.dumps(summary)}
