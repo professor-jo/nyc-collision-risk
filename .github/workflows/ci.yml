@@ -50,6 +50,10 @@ jobs:
       - name: Build Lambda deployment package
         run: bash scripts/build_lambda_package.sh
 
+      # Step 4b: Build the streaming Lambda layer (h3) the StreamingStack tests require
+      - name: Build streaming Lambda layer
+        run: bash scripts/build_streaming_layer.sh
+
       # Step 5: Check Python syntax
       - name: Check Python syntax (including Glue ETL)
         run: python -m compileall -q ingestion glue infra

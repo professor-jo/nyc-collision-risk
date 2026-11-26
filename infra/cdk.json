@@ -1,6 +1,6 @@
 {
   "app": "python3 app.py",
-  "build": "../scripts/build_lambda_package.sh",
+  "build": "../scripts/build_lambda_package.sh && ../scripts/build_streaming_layer.sh",
   "watch": {
     "include": [
       "**"

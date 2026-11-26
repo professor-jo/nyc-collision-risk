@@ -13,6 +13,7 @@ data/
 # AWS CDK generated files
 cdk.out/
 lambda_package/
+streaming_layer/
 
 # Local credentials and environment variables
 .env

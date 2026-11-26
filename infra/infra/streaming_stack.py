@@ -10,7 +10,9 @@ What it does:
    - Gets the stream name via the KINESIS_STREAM_NAME env variable.
    - No automatic retries: the next scheduled run replaces a failed one.
 3. Lets the producer Lambda write records to the stream.
-4. Adds an EventBridge rule that runs the producer every 5 minutes.
+4. Deploys the consumer Lambda with a layer holding h3, which the
+   Lambda runtime doesn't include (built by scripts/build_streaming_layer.sh).
+5. Adds an EventBridge rule that runs the producer every 5 minutes.
    - Off by default. Turn it on with:
      cdk deploy StreamingStack -c producer_schedule_enabled=true
 '''
@@ -33,6 +35,10 @@ from constructs import Construct
 
 # The streaming/ folder holds the producer code.
 STREAMING_DIR = Path(__file__).resolve().parents[2] / "streaming"
+
+# Third-party dependencies (h3) for the consumer, built by
+# scripts/build_streaming_layer.sh before every synth, diff and deploy.
+STREAMING_LAYER_DIR = Path(__file__).resolve().parents[2] / "streaming_layer"
 
 PRODUCER_SCHEDULE_MINUTES = 5
 
@@ -115,6 +121,15 @@ class StreamingStack(Stack):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
         )
 
+        # The consumer imports h3, which the Lambda runtime doesn't include.
+        self.streaming_dependencies_layer = lambda_.LayerVersion(
+            self,
+            "StreamingDependencies",
+            code=lambda_.Code.from_asset(str(STREAMING_LAYER_DIR)),
+            compatible_runtimes=[lambda_.Runtime.PYTHON_3_12],
+            compatible_architectures=[lambda_.Architecture.X86_64],
+            description="h3 for the streaming consumer Lambda",
+        )
 
         self.consumer_lambda = lambda_.Function(
             self,
@@ -127,6 +142,7 @@ class StreamingStack(Stack):
             ),
             timeout=Duration.seconds(30),
             memory_size=256,
+            layers=[self.streaming_dependencies_layer],
             environment={
                 "LATEST_TRAFFIC_TABLE_NAME": self.latest_traffic_table.table_name,
             },

@@ -66,6 +66,20 @@ def test_latest_traffic_table_uses_link_id():
     })
 
 
+def test_consumer_gets_the_h3_dependency_layer():
+    template = synth()
+
+    template.resource_count_is("AWS::Lambda::LayerVersion", 1)
+    template.has_resource_properties("AWS::Lambda::LayerVersion", {
+        "CompatibleRuntimes": ["python3.12"],
+        "CompatibleArchitectures": ["x86_64"],
+    })
+    template.has_resource_properties("AWS::Lambda::Function", {
+        "Handler": "consumer_lambda.lambda_handler",
+        "Layers": [{"Ref": assertions.Match.string_like_regexp("StreamingDependencies")}],
+    })
+
+
 def test_schedule_is_disabled_by_default():
     template = synth()
 
