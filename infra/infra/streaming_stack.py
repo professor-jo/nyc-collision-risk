@@ -25,6 +25,8 @@ from aws_cdk import (
     aws_events_targets as targets,
     aws_kinesis as kinesis,
     aws_lambda as lambda_,
+    aws_lambda_event_sources as event_sources,
+    aws_dynamodb as dynamodb,
 )
 from constructs import Construct
 
@@ -102,6 +104,45 @@ class StreamingStack(Stack):
 
         # Allow the producer to publish records to Kinesis.
         self.traffic_weather_stream.grant_write(self.producer_lambda)
+
+        self.latest_traffic_table = dynamodb.Table(
+            self,
+            "LatestTraffic",
+            partition_key=dynamodb.Attribute(
+                name="link_id",
+                type=dynamodb.AttributeType.STRING,
+            ),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+        )
+
+
+        self.consumer_lambda = lambda_.Function(
+            self,
+            "TrafficWeatherConsumer",
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            handler="consumer_lambda.lambda_handler",
+            code=lambda_.Code.from_asset(
+                str(STREAMING_DIR),
+                exclude=["test_*.py", "__pycache__", "*.json"],
+            ),
+            timeout=Duration.seconds(30),
+            memory_size=256,
+            environment={
+                "LATEST_TRAFFIC_TABLE_NAME": self.latest_traffic_table.table_name,
+            },
+        )
+
+        self.latest_traffic_table.grant_write_data(self.consumer_lambda)
+
+        self.consumer_lambda.add_event_source(
+            event_sources.KinesisEventSource(
+                self.traffic_weather_stream,
+                starting_position=lambda_.StartingPosition.LATEST,
+                batch_size=100,
+                enabled=False,
+                report_batch_item_failures=True,
+            )
+        )
 
         # Run the producer every 5 minutes (off unless enabled).
         self.producer_schedule = events.Rule(

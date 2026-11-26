@@ -54,10 +54,16 @@ def test_producer_gets_stream_name_and_no_retries():
     )
 
 
-def test_producer_has_no_watermark_table():
+def test_latest_traffic_table_uses_link_id():
     template = synth()
 
-    template.resource_count_is("AWS::DynamoDB::Table", 0)
+    template.resource_count_is("AWS::DynamoDB::Table", 1)
+    template.has_resource_properties("AWS::DynamoDB::Table", {
+        "KeySchema": [
+            {"AttributeName": "link_id", "KeyType": "HASH"},
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+    })
 
 
 def test_schedule_is_disabled_by_default():
