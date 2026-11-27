@@ -121,6 +121,16 @@ class StreamingStack(Stack):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
         )
 
+        self.latest_weather_table = dynamodb.Table(
+            self,
+            "LatestWeather",
+            partition_key=dynamodb.Attribute(
+                name="location_id",
+                type=dynamodb.AttributeType.STRING,
+            ),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+        )
+
         # The consumer imports h3, which the Lambda runtime doesn't include.
         self.streaming_dependencies_layer = lambda_.LayerVersion(
             self,
@@ -145,10 +155,13 @@ class StreamingStack(Stack):
             layers=[self.streaming_dependencies_layer],
             environment={
                 "LATEST_TRAFFIC_TABLE_NAME": self.latest_traffic_table.table_name,
+                "LATEST_WEATHER_TABLE_NAME": self.latest_weather_table.table_name,
             },
         )
 
         self.latest_traffic_table.grant_write_data(self.consumer_lambda)
+
+        self.latest_weather_table.grant_write_data(self.consumer_lambda)
 
         self.consumer_lambda.add_event_source(
             event_sources.KinesisEventSource(

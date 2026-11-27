@@ -9,9 +9,14 @@ Kinesis will trigger it with a batch of records. For each record it:
 2. Skips events already seen in the same batch (same event_id).
 3. For traffic events, adds the road link's H3 cell (resolution 9) and
    writes the reading to the latest-traffic DynamoDB table, keeping only
-   the newest reading per link_id. Weather events are skipped for now.
-4. Reports records that hit a temporary DynamoDB error back to Kinesis,
-   so only those records are retried.
+   the newest reading per link_id.
+   For weather events, writes the reading to the latest-weather DynamoDB
+   table, keeping only the newest reading per location_id.
+4. Reports records that hit a temporary DynamoDB error back to Kinesis.
+   Kinesis then retries from the lowest failed sequence number, so later
+   records in the batch can be delivered again too. The conditional
+   writes make those replays safe: an older or repeated reading never
+   overwrites a newer one in either table.
 '''
 
 import base64
@@ -67,8 +72,41 @@ def write_latest_traffic(table, event):
     return True
 
 
+
+
+def write_latest_weather(table, event):
+    observed_at = datetime.fromisoformat(event["observed_at"])
+    observed_at = observed_at.astimezone(timezone.utc).isoformat(
+        timespec="microseconds"
+    )
+
+    item = {
+        "location_id": "manhattan",
+        "event_id": event["event_id"],
+        "observed_at": observed_at,
+    }
+    for name, value in event["measurements"].items():
+        if value is not None:
+            item[name] = Decimal(str(value))
+
+    try:
+        table.put_item(
+            Item=item,
+            ConditionExpression=(
+                Attr("observed_at").not_exists()
+                | Attr("observed_at").lt(observed_at)
+            ),
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+
+    return True
+
+
 # DynamoDB errors that go away on retry. A record that hits one is
-# reported back to Kinesis so only that record is retried.
+# reported back to Kinesis, which retries from that record onward.
 RETRYABLE_ERROR_CODES = {
     "ProvisionedThroughputExceededException",
     "ThrottlingException",
@@ -78,10 +116,11 @@ RETRYABLE_ERROR_CODES = {
 
 # Created on first use and reused while the Lambda container stays warm.
 latest_traffic_table = None
+latest_weather_table = None
 
 
 def lambda_handler(event, context):
-    global latest_traffic_table
+    global latest_traffic_table, latest_weather_table
 
     seen_event_ids = set()
     duplicate_count = 0
@@ -98,6 +137,24 @@ def lambda_handler(event, context):
             duplicate_count += 1
             continue
         seen_event_ids.add(event_id)
+
+        # Weather events go into the latest-weather table.
+        if decoded_event["event_type"] == "weather":
+            if latest_weather_table is None:
+                latest_weather_table = boto3.resource("dynamodb").Table(
+                    os.environ["LATEST_WEATHER_TABLE_NAME"]
+                )
+
+            try:
+                write_latest_weather(latest_weather_table, decoded_event)
+            except ClientError as error:
+                if error.response["Error"]["Code"] not in RETRYABLE_ERROR_CODES:
+                    raise
+
+                batch_item_failures.append({
+                    "itemIdentifier": record["kinesis"]["sequenceNumber"],
+                })
+            continue
 
         # Only traffic events go into the latest-traffic table.
         if decoded_event["event_type"] != "traffic":
@@ -128,7 +185,9 @@ def lambda_handler(event, context):
         f"{len(batch_item_failures)} to retry"
     )
 
-    # With report_batch_item_failures=True, Kinesis retries only these records.
+    # With report_batch_item_failures=True, Kinesis retries from the lowest
+    # failed sequence number, so later records may be redelivered as well;
+    # the conditional writes keep those replays from rolling data back.
     return {"batchItemFailures": batch_item_failures}
 
 

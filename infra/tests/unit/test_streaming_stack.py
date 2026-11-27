@@ -57,7 +57,8 @@ def test_producer_gets_stream_name_and_no_retries():
 def test_latest_traffic_table_uses_link_id():
     template = synth()
 
-    template.resource_count_is("AWS::DynamoDB::Table", 1)
+    # LatestTraffic and LatestWeather
+    template.resource_count_is("AWS::DynamoDB::Table", 2)
     template.has_resource_properties("AWS::DynamoDB::Table", {
         "KeySchema": [
             {"AttributeName": "link_id", "KeyType": "HASH"},
@@ -115,3 +116,14 @@ def test_schedule_flag_parsing(value, expected):
 def test_schedule_flag_rejects_unknown_values():
     with pytest.raises(ValueError, match="producer_schedule_enabled"):
         schedule_enabled_from_context("maybe")
+
+
+def test_latest_weather_table_uses_location_id():
+    template = synth()
+
+    template.has_resource_properties("AWS::DynamoDB::Table", {
+        "KeySchema": [
+            {"AttributeName": "location_id", "KeyType": "HASH"},
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+    })
