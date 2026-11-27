@@ -63,3 +63,5 @@ def test_weather_record_is_written_to_the_weather_table(weather_table):
     assert item["observed_at"] == "2026-11-27T01:00:00.000000+00:00"
     assert item["temperature_c"] == Decimal("8.0")
     assert item["weather_code"] == Decimal("0")
+    # 24 hours after the reading: 2026-11-28T01:00:00Z
+    assert item["expires_at"] == 1795827600

@@ -127,3 +127,16 @@ def test_latest_weather_table_uses_location_id():
         ],
         "BillingMode": "PAY_PER_REQUEST",
     })
+
+
+@pytest.mark.parametrize("key", ["link_id", "location_id"])
+def test_latest_tables_expire_items_with_ttl(key):
+    template = synth()
+
+    template.has_resource_properties("AWS::DynamoDB::Table", {
+        "KeySchema": [{"AttributeName": key, "KeyType": "HASH"}],
+        "TimeToLiveSpecification": {
+            "AttributeName": "expires_at",
+            "Enabled": True,
+        },
+    })

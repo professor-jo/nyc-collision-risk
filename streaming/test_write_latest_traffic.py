@@ -30,6 +30,8 @@ def test_writes_latest_traffic(traffic_event):
             "event_id": "test-event",
             "observed_at": timestamp,
             "h3_res9": None,
+            # 24 hours after the reading: 2026-11-28T01:02:03Z
+            "expires_at": 1795827723,
             "speed_mph": Decimal("21.5"),
         },
         ConditionExpression=(

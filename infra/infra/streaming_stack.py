@@ -119,6 +119,8 @@ class StreamingStack(Stack):
                 type=dynamodb.AttributeType.STRING,
             ),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            # The consumer sets expires_at to 24 hours after each reading.
+            time_to_live_attribute="expires_at",
         )
 
         self.latest_weather_table = dynamodb.Table(
@@ -129,6 +131,8 @@ class StreamingStack(Stack):
                 type=dynamodb.AttributeType.STRING,
             ),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            # The consumer sets expires_at to 24 hours after each reading.
+            time_to_live_attribute="expires_at",
         )
 
         # The consumer imports h3, which the Lambda runtime doesn't include.
@@ -168,7 +172,7 @@ class StreamingStack(Stack):
                 self.traffic_weather_stream,
                 starting_position=lambda_.StartingPosition.LATEST,
                 batch_size=100,
-                enabled=False,
+                enabled=True,
                 report_batch_item_failures=True,
             )
         )

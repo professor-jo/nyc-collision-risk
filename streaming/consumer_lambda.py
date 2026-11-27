@@ -26,7 +26,7 @@ import h3
 import os
 import boto3
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 
 from boto3.dynamodb.conditions import Attr
@@ -40,16 +40,19 @@ def get_latest_traffic_table():
 
 def write_latest_traffic(table, event):
     location = event["location"]
-    observed_at = datetime.fromisoformat(event["observed_at"])
-    observed_at = observed_at.astimezone(timezone.utc).isoformat(
+    observation_time = datetime.fromisoformat(event["observed_at"])
+    observed_at = observation_time.astimezone(timezone.utc).isoformat(
         timespec="microseconds"
     )
+    expires_at = int((observation_time + timedelta(hours=24)).timestamp())
 
     item = {
         "link_id": location["link_id"],
         "event_id": event["event_id"],
         "observed_at": observed_at,
         "h3_res9": location.get("h3_res9"),
+        # DynamoDB TTL deletes the item about 24 hours after the reading.
+        "expires_at": expires_at,
     }
     for name in ("speed_mph", "travel_time_seconds"):
         value = event["measurements"].get(name)
@@ -75,15 +78,18 @@ def write_latest_traffic(table, event):
 
 
 def write_latest_weather(table, event):
-    observed_at = datetime.fromisoformat(event["observed_at"])
-    observed_at = observed_at.astimezone(timezone.utc).isoformat(
+    observation_time = datetime.fromisoformat(event["observed_at"])
+    observed_at = observation_time.astimezone(timezone.utc).isoformat(
         timespec="microseconds"
     )
+    expires_at = int((observation_time + timedelta(hours=24)).timestamp())
 
     item = {
         "location_id": "manhattan",
         "event_id": event["event_id"],
         "observed_at": observed_at,
+        # DynamoDB TTL deletes the item about 24 hours after the reading.
+        "expires_at": expires_at,
     }
     for name, value in event["measurements"].items():
         if value is not None:
