@@ -42,6 +42,7 @@ from aws_cdk import (
     aws_redshiftserverless as redshiftserverless,
     aws_ec2 as ec2,
     custom_resources as cr,
+    CfnOutput,
 )
 
 from constructs import Construct
@@ -155,6 +156,13 @@ class InfraStack(Stack):
             Tags.of(bucket).add("project", "nyc-risk")
             Tags.of(bucket).add("sp", "SP0")
             Tags.of(bucket).add("layer", layer)
+
+        CfnOutput(
+            self,
+            "BronzeBucketName",
+            value=bronze_bucket.bucket_name,
+            export_name="NycCollisionBronzeBucketName",
+        )
 
 
         # IAM role assumed by AWS Glue jobs

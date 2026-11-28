@@ -29,6 +29,11 @@ from aws_cdk import (
     aws_lambda as lambda_,
     aws_lambda_event_sources as event_sources,
     aws_dynamodb as dynamodb,
+    Fn,
+    aws_s3 as s3,
+    aws_kinesisfirehose as firehose,
+    aws_iam as iam,
+    aws_glue as glue,
 )
 from constructs import Construct
 
@@ -73,6 +78,17 @@ class StreamingStack(Stack):
         **kwargs
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
+
+        # Reference the existing Bronze bucket from InfraStack.
+        bronze_bucket_name = Fn.import_value(
+            "NycCollisionBronzeBucketName"
+        )
+
+        self.bronze_bucket = s3.Bucket.from_bucket_name(
+            self,
+            "ExistingBronzeBucket",
+            bronze_bucket_name,
+        )
 
         schedule_enabled = schedule_enabled_from_context(
             self.node.try_get_context("producer_schedule_enabled")
@@ -176,6 +192,218 @@ class StreamingStack(Stack):
                 report_batch_item_failures=True,
             )
         )
+
+        # Firehose needs permission to read Kinesis and write to S3.
+        self.firehose_role = iam.Role(
+            self,
+            "StreamingFirehoseRole",
+            assumed_by=iam.ServicePrincipal("firehose.amazonaws.com"),
+        )
+
+
+        self.streaming_firehose = firehose.CfnDeliveryStream(
+            self,
+            "TrafficWeatherFirehose",
+            delivery_stream_name="nyc-collision-traffic-weather-archive",
+            delivery_stream_type="KinesisStreamAsSource",
+
+            kinesis_stream_source_configuration=(
+                firehose.CfnDeliveryStream.KinesisStreamSourceConfigurationProperty(
+                    kinesis_stream_arn=self.traffic_weather_stream.stream_arn,
+                    role_arn=self.firehose_role.role_arn,
+                )
+            ),
+
+            extended_s3_destination_configuration=(
+                firehose.CfnDeliveryStream.ExtendedS3DestinationConfigurationProperty(
+                    bucket_arn=self.bronze_bucket.bucket_arn,
+                    role_arn=self.firehose_role.role_arn,
+
+                    # Keep Parquet files separate from previously archived raw JSON.
+                    prefix="streaming/parquet/traffic-weather/",
+
+                    # Failed conversions are stored separately for inspection.
+                    error_output_prefix=(
+                        "streaming/errors/"
+                        "!{firehose:error-output-type}/"
+                    ),
+
+                    # Format conversion requires a minimum 64 MiB buffer.
+                    buffering_hints=(
+                        firehose.CfnDeliveryStream.BufferingHintsProperty(
+                            interval_in_seconds=300,
+                            size_in_m_bs=64,
+                        )
+                    ),
+
+                    data_format_conversion_configuration=(
+                        firehose.CfnDeliveryStream.DataFormatConversionConfigurationProperty(
+                            enabled=True,
+
+                            # Interpret incoming records as JSON.
+                            input_format_configuration=(
+                                firehose.CfnDeliveryStream.InputFormatConfigurationProperty(
+                                    deserializer=(
+                                        firehose.CfnDeliveryStream.DeserializerProperty(
+                                            open_x_json_ser_de=(
+                                                firehose.CfnDeliveryStream.OpenXJsonSerDeProperty()
+                                            )
+                                        )
+                                    )
+                                )
+                            ),
+
+                            # Convert JSON into compressed Parquet.
+                            output_format_configuration=(
+                                firehose.CfnDeliveryStream.OutputFormatConfigurationProperty(
+                                    serializer=(
+                                        firehose.CfnDeliveryStream.SerializerProperty(
+                                            parquet_ser_de=(
+                                                firehose.CfnDeliveryStream.ParquetSerDeProperty(
+                                                    compression="SNAPPY"
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            ),
+
+                            # Read the schema from our existing Glue table.
+                            schema_configuration=(
+                                firehose.CfnDeliveryStream.SchemaConfigurationProperty(
+                                    catalog_id=self.account,
+                                    database_name="nyc_collision_lakehouse",
+                                    table_name="streaming_traffic_weather",
+                                    region=self.region,
+                                    role_arn=self.firehose_role.role_arn,
+                                    version_id="LATEST",
+                                )
+                            ),
+                        )
+                    ),
+                )
+            ),
+        )
+
+        # This defines the structure the firehose will use for JSON to Parquet conversion.
+        # AWS requries Glue schema to maatch the JSON fields
+        self.streaming_glue_table = glue.CfnTable(
+            self,
+            "StreamingTrafficWeatherTable",
+            catalog_id=self.account,
+            database_name="nyc_collision_lakehouse",
+
+            table_input=glue.CfnTable.TableInputProperty(
+                name="streaming_traffic_weather",
+                table_type="EXTERNAL_TABLE",
+
+                parameters={
+                    "classification": "parquet",
+                    "EXTERNAL": "TRUE",
+                },
+
+                storage_descriptor=glue.CfnTable.StorageDescriptorProperty(
+                    location=(
+                        f"s3://{self.bronze_bucket.bucket_name}/"
+                        "streaming/parquet/traffic-weather/"
+                    ),
+
+                    columns=[
+                        glue.CfnTable.ColumnProperty(
+                            name="event_id", type="string"
+                        ),
+                        glue.CfnTable.ColumnProperty(
+                            name="event_type", type="string"
+                        ),
+                        glue.CfnTable.ColumnProperty(
+                            name="source", type="string"
+                        ),
+                        glue.CfnTable.ColumnProperty(
+                            name="observed_at", type="string"
+                        ),
+                        glue.CfnTable.ColumnProperty(
+                            name="ingested_at", type="string"
+                        ),
+                        glue.CfnTable.ColumnProperty(
+                            name="location",
+                            type=(
+                                "struct<link_id:string,borough:string,"
+                                "link_points:string,latitude:double,"
+                                "longitude:double>"
+                            ),
+                        ),
+                        glue.CfnTable.ColumnProperty(
+                            name="measurements",
+                            type=(
+                                "struct<speed_mph:double,"
+                                "travel_time_seconds:double,"
+                                "temperature_c:double,"
+                                "precipitation_mm:double,"
+                                "rain_mm:double,"
+                                "wind_speed_kmh:double,"
+                                "weather_code:int>"
+                            ),
+                        ),
+                    ],
+
+                    input_format=(
+                        "org.apache.hadoop.hive.ql.io.parquet."
+                        "MapredParquetInputFormat"
+                    ),
+                    output_format=(
+                        "org.apache.hadoop.hive.ql.io.parquet."
+                        "MapredParquetOutputFormat"
+                    ),
+                    serde_info=glue.CfnTable.SerdeInfoProperty(
+                        serialization_library=(
+                            "org.apache.hadoop.hive.ql.io.parquet.serde."
+                            "ParquetHiveSerDe"
+                        )
+                    ),
+                ),
+            ),
+        )
+
+        # Read incoming traffic/weather events from Kinesis.
+        self.traffic_weather_stream.grant_read(self.firehose_role)
+
+        # Write the archived events into the existing Bronze bucket.
+        self.bronze_bucket.grant_read_write(self.firehose_role)
+
+        # Permissions for Firehose's S3 multipart upload operations.
+        self.firehose_role.add_to_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "s3:AbortMultipartUpload",
+                    "s3:ListBucketMultipartUploads",
+                ],
+                resources=[self.bronze_bucket.bucket_arn],
+            )
+        )
+
+        # Let Firehose read the Glue table schema.
+        self.firehose_role.add_to_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "glue:GetTable",
+                    "glue:GetTableVersion",
+                    "glue:GetTableVersions",
+                ],
+                resources=[
+                    f"arn:aws:glue:{self.region}:{self.account}:catalog",
+                    f"arn:aws:glue:{self.region}:{self.account}:database/nyc_collision_lakehouse",
+                    f"arn:aws:glue:{self.region}:{self.account}:table/nyc_collision_lakehouse/streaming_traffic_weather",
+                ],
+            )
+        )
+
+        # Firehose checks its role's permissions when it's created, and
+        # CfnDeliveryStream (L1) doesn't wait for the role's policy on its
+        # own. Depending on the role includes its DefaultPolicy.
+        self.streaming_firehose.node.add_dependency(self.firehose_role)
+
+        # Parquet conversion reads its schema from this table.
+        self.streaming_firehose.add_dependency(self.streaming_glue_table)
 
         # Run the producer every 5 minutes (off unless enabled).
         self.producer_schedule = events.Rule(
