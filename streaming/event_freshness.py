@@ -1,8 +1,10 @@
 from datetime import datetime, timezone, timedelta
 
-# Initial freshness thresholds (adjust after profiling API later latency)
+# Freshness thresholds, set from the latency profiled in Athena (Nov 2026):
+# NYC DOT traffic arrives 95-114 minutes after it's observed, and
+# Open-Meteo weather 11-13 minutes after.
 MAX_EVENT_AGE = {
-    "traffic": timedelta(minutes=30),
+    "traffic": timedelta(hours=3),
     "weather": timedelta(minutes=45),
 }
 

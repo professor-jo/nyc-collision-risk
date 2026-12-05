@@ -14,11 +14,11 @@ recent_event = {
     ).isoformat(),
 }
 
-# An old traffic observation should fail.
+# An old traffic observation (past the 3-hour limit) should fail.
 stale_event = {
     "event_type": "traffic",
     "observed_at": (
-        now - timedelta(hours=2)
+        now - timedelta(hours=4)
     ).isoformat(),
 }
 

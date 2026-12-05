@@ -31,6 +31,7 @@ from decimal import Decimal
 
 from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
+from event_freshness import is_event_fresh
 
 
 def get_latest_traffic_table():
@@ -130,6 +131,7 @@ def lambda_handler(event, context):
 
     seen_event_ids = set()
     duplicate_count = 0
+    stale_count = 0
     batch_item_failures = []
 
     for record in event["Records"]:
@@ -143,6 +145,11 @@ def lambda_handler(event, context):
             duplicate_count += 1
             continue
         seen_event_ids.add(event_id)
+
+        # Do not store old observations as current conditions
+        if not is_event_fresh(decoded_event):
+            stale_count += 1
+            continue
 
         # Weather events go into the latest-weather table.
         if decoded_event["event_type"] == "weather":
@@ -188,6 +195,7 @@ def lambda_handler(event, context):
     print(
         f"Processed {len(event['Records'])} records, "
         f"skipped {duplicate_count} duplicates, "
+        f"skipped {stale_count} stale observations, "
         f"{len(batch_item_failures)} to retry"
     )
 
