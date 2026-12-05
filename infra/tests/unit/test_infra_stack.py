@@ -503,6 +503,13 @@ def test_pipeline_alarm_emails_the_alert_topic(template, metric_name):
     assert "IngestionAlertTopic" in properties["AlarmActions"][0]["Ref"]
 
 
+def test_alert_topic_is_exported_for_the_streaming_stack(template):
+    template.has_output("AlertTopicArn", {
+        "Value": {"Ref": Match.string_like_regexp("IngestionAlertTopic")},
+        "Export": {"Name": "NycCollisionAlertTopicArn"},
+    })
+
+
 BACKFILL_INPUT = {
     "mode": "backfill",
     "backfill_start": "2026-10-01",
@@ -657,12 +664,11 @@ def test_redshift_port_is_open_only_to_the_dbt_client(template):
     ]
 
 
-def test_redshift_workgroup_is_public_in_three_subnets(template):
+def test_redshift_workgroup_runs_in_three_subnets(template):
     workgroups = template.find_resources("AWS::RedshiftServerless::Workgroup")
     assert len(workgroups) == 1
     properties = next(iter(workgroups.values()))["Properties"]
 
-    assert properties["PubliclyAccessible"] is True
     assert len(properties["SubnetIds"]) == 3
     assert len(properties["SecurityGroupIds"]) == 1
     template.resource_count_is("AWS::EC2::Subnet", 3)
@@ -816,3 +822,27 @@ def test_dbt_client_cidrs_accepts_one_or_more_networks(value, expected):
     from infra.infra_stack import validate_dbt_client_cidrs
 
     assert validate_dbt_client_cidrs(value) == expected
+
+
+def workgroup_public_flag(extra_context):
+    app = cdk.App(context={**TEST_CONTEXT, **extra_context})
+    template = Template.from_stack(InfraStack(app, "TestStack"))
+    [workgroup] = template.find_resources(
+        "AWS::RedshiftServerless::Workgroup"
+    ).values()
+    return workgroup["Properties"]["PubliclyAccessible"]
+
+
+def test_redshift_is_private_by_default_to_avoid_the_public_ip_charge(template):
+    template.has_resource_properties("AWS::RedshiftServerless::Workgroup", {
+        "PubliclyAccessible": False,
+    })
+
+
+def test_redshift_public_flag_opens_the_endpoint_for_dbt():
+    assert workgroup_public_flag({"redshift_public": "true"}) is True
+
+
+def test_redshift_public_flag_rejects_unknown_values():
+    with pytest.raises(ValueError, match="redshift_public"):
+        workgroup_public_flag({"redshift_public": "maybe"})

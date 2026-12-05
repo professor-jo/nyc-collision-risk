@@ -51,6 +51,22 @@ from constructs import Construct
 MAX_DBT_CLIENT_CIDRS = 5
 
 
+def bool_from_context(name, value, default=False):
+    """Read a true/false CDK context flag (-c sends it as a string)."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes"):
+        return True
+    if text in ("false", "0", "no", ""):
+        return False
+
+    raise ValueError(f"{name} must be true or false, got {value!r}")
+
+
 def validate_dbt_client_cidrs(value):
     """
     Return the developer CIDRs allowed to reach Redshift on port 5439.
@@ -381,6 +397,14 @@ class InfraStack(Stack):
 
         alert_topic.add_subscription(
             subscriptions.EmailSubscription(budget_email)
+        )
+
+        # StreamingStack imports this so its alarms email the same address.
+        CfnOutput(
+            self,
+            "AlertTopicArn",
+            value=alert_topic.topic_arn,
+            export_name="NycCollisionAlertTopicArn",
         )
 
         error_alarm.add_alarm_action(
@@ -1156,9 +1180,14 @@ class InfraStack(Stack):
             base_capacity=WAREHOUSE_BASE_RPU,
             # Stops a single heavy query from scaling past the base size.
             max_capacity=WAREHOUSE_BASE_RPU,
-            # Reachable from the internet, but the security group only
-            # admits the dbt_client_cidr ranges on port 5439.
-            publicly_accessible=True,
+            # A public endpoint holds a public IPv4 address, billed every
+            # hour (~$3.65/month) even when idle. Off by default; deploy
+            # with -c redshift_public=true for a dbt session. When on, the
+            # security group admits only the dbt_client_cidr ranges.
+            publicly_accessible=bool_from_context(
+                "redshift_public",
+                self.node.try_get_context("redshift_public"),
+            ),
             subnet_ids=[subnet.ref for subnet in warehouse_subnets],
             security_group_ids=[warehouse_security_group.attr_group_id],
         )

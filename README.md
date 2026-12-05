@@ -102,6 +102,9 @@ cdk diff -c budget_email=you@example.com -c dbt_client_cidr=$(curl -s https://ch
 cdk deploy -c budget_email=you@example.com -c dbt_client_cidr=$(curl -s https://checkip.amazonaws.com)/32
 ```
 
+The Redshift public endpoint and the Kinesis stream bill by the hour, so they're off by default. Add `-c redshift_public=true` for a dbt session and deploy StreamingStack with `-c streaming_enabled=true` for a streaming demo. See [developer commands](docs/developer_commands.md) for details.
+
+
 Ingestion stops with an error if its checkpoint is missing, so a new environment needs one created once, after the first deploy. This command refuses to overwrite an existing checkpoint:
 
 ```bash

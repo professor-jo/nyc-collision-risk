@@ -77,6 +77,26 @@ cdk deploy -c budget_email=you@example.com -c dbt_client_cidr=$(curl -s https://
 
 The stack refuses to build without it, and rejects any entry wider than a /24. When one of your IPs changes, deploy again with the new list.
 
+### Turn paid resources on only when you need them
+
+Two resources bill every hour whether or not you use them, so both are off by default:
+
+| Flag | What it turns on | Cost while on |
+|---|---|---|
+| `-c redshift_public=true` (InfraStack) | The Redshift public endpoint, so local dbt can connect | ~$0.005/hour (~$3.65/month) for its public IPv4 address |
+| `-c streaming_enabled=true` (StreamingStack) | Kinesis, both Lambdas, Firehose and the streaming alarms | ~$0.015/hour (~$10.80/month) for the Kinesis shard |
+
+Before a dbt session, deploy InfraStack with `-c redshift_public=true` added to the command above. Afterwards, deploy again without it. Each switch takes a few minutes.
+
+For streaming:
+
+```bash
+cdk deploy StreamingStack -c streaming_enabled=true --profile nyc-capstone   # on
+cdk deploy StreamingStack --profile nyc-capstone                             # off
+```
+
+Turning streaming off keeps the LatestTraffic/LatestWeather tables, their data, the Glue table and the S3 archive. The Lambdas get new names each time streaming is turned on, so look them up again before invoking them.
+
 ## 5. Run the Silver Glue job
 
 ```bash
