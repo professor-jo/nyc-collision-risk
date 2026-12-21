@@ -10,7 +10,7 @@ All infrastructure is defined as code with the **AWS CDK (Python)** in [`infra/`
 
 ## Tech stack
 
-Python 3.12 · AWS Step Functions · AWS Lambda · AWS Glue (PySpark) · Apache Iceberg · Amazon Athena · H3 · Amazon EventBridge · Amazon S3 · Amazon DynamoDB · Amazon SQS · Amazon CloudWatch · Amazon SNS · AWS Budgets · AWS CDK (Python) · pytest
+Python 3.12 · AWS Step Functions · AWS Lambda · AWS Glue (PySpark) · Apache Iceberg · Amazon Athena · Amazon Redshift Serverless · dbt · H3 · Amazon EventBridge · Amazon S3 · Amazon DynamoDB · Amazon SQS · Amazon CloudWatch · Amazon SNS · AWS Budgets · AWS CDK (Python) · pytest
 
 ## Project phases
 
@@ -19,8 +19,10 @@ Python 3.12 · AWS Step Functions · AWS Lambda · AWS Glue (PySpark) · Apache 
 | P0 | Infrastructure foundation | Complete |
 | P1 | Incremental ingestion into Bronze | Complete |
 | P2 | Silver Iceberg table with H3 enrichment | Complete |
-| P3 | Step Functions orchestration | Deployed; first scheduled execution still to be verified |
-| Later | Gold layer, analysis, ML | Not started |
+| P3 | Step Functions orchestration | Complete; runs daily |
+| P4 | Redshift + dbt Gold star schema and SQL analysis | Complete. See [findings](docs/p4_sql_findings.md) |
+| P5 | Streaming traffic and weather | In progress |
+| P6 | Collision risk modelling | Not started |
 
 ## Architecture
 
@@ -90,7 +92,9 @@ These ran against the deployed stack on November 8–9, 2026.
 | Input and mode routing | `test-state` | Missing fields, replay, backfill and normal runs all routed correctly |
 | EventBridge cutover | Live rule and Lambda policy | The rule's only target is the state machine with `{"trigger": "scheduled"}`, and EventBridge can no longer invoke the Lambda |
 
-**Not yet exercised on AWS:** a scheduled execution, new Bronze data triggering Glue automatically, a successful backfill, a real lock conflict, a stopped-execution recovery, and a real Glue failure. These paths are covered by unit tests that walk the generated state machine.
+**Scheduled runs:** daily since 2026-11-10. As of 2026-12-21, 40 succeeded and 2 failed on NYC Open Data API timeouts, each caught up the next day. These runs also exercise new Bronze data triggering Glue.
+
+**Not yet exercised on AWS:** a successful backfill, a real lock conflict, a stopped-execution recovery, and a real Glue failure. These paths are covered by unit tests that walk the generated state machine.
 
 ## Deploying
 
@@ -265,3 +269,12 @@ I've implemented the following:
 - Added CloudWatch alarms and an SQS dead-letter queue, with alerts by email through SNS
 - Moved the daily EventBridge schedule from the Lambda to the state machine
 - Tested the workflow on AWS, with the results in [AWS test results](#aws-test-results)
+
+### P4: Gold layer and SQL analysis
+
+I've implemented the following:
+
+- Provisioned Redshift Serverless with CDK, reading Silver through a Spectrum external schema, with the public endpoint off unless a dbt session needs it
+- Built a dbt project: a staging view, a Gold star schema (`fact_collision`, time, location and factor dimensions, and a collision-factor bridge) as tables, and four analytical marts as views
+- Added 19 data tests on keys and relationships. `dbt build` passes 29 of 29
+- Analysed time, place, severity and contributing factors, with the queries in `dbt/nyc_collision_analytics/analyses/` and the findings in [docs/p4_sql_findings.md](docs/p4_sql_findings.md)

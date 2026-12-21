@@ -5,9 +5,11 @@
 | P0: Cloud Foundations | Set up a secure, reproducible AWS environment | ✅ Complete |
 | P1: Batch Data Ingestion | Collect NYC collision data automatically and store it safely | ✅ Complete |
 | P2: Silver Layer | Turn raw, duplicated JSON into a clean, queryable Iceberg table | ✅ Core implementation complete |
-| P3: Pipeline Orchestration | Run ingestion and Silver as one scheduled, safe pipeline | 🟡 Design complete |
+| P3: Pipeline Orchestration | Run ingestion and Silver as one scheduled, safe pipeline | ✅ Complete |
+| P4: Gold Layer & SQL Analysis | Model Silver as a star schema in Redshift and answer the four analysis questions | ✅ Complete |
+| P5: Streaming | Live traffic and weather through Kinesis | 🟡 In progress (not yet tracked here) |
 
-`infra/infra/infra_stack.py` is one CDK stack shared by all three phases.
+`infra/infra/infra_stack.py` holds P0–P4 in one CDK stack. P5 lives in `infra/infra/streaming_stack.py`.
 
 ---
 
@@ -196,7 +198,7 @@ Built and deployed an AWS Glue PySpark ETL pipeline that transforms raw NYC coll
 
 ## P3 — Pipeline Orchestration Checklist
 
-**Status: 🟡 Design Complete, Build Not Started**
+**Status: ✅ Complete**
 
 ### Checklist
 
@@ -209,13 +211,92 @@ Built and deployed an AWS Glue PySpark ETL pipeline that transforms raw NYC coll
 
 #### Build
 
-- [ ] Return a structured result from the ingestion Lambda and raise `IngestionLockHeld` instead of returning 409.
-- [ ] Run the lookback only on the final catch-up loop.
-- [ ] Add a backfill mode that fetches a date range without moving the watermark.
-- [ ] Set Glue `MaxConcurrentRuns = 1` and accept `--PIPELINE_RUN_ID`.
-- [ ] Build the Step Functions state machine with the pipeline lock, catch-up loop and Silver gate.
-- [ ] Point the daily EventBridge rule at the state machine instead of the Lambda.
-- [ ] Add SNS failure notification and an `ExecutionsFailed` alarm.
-- [ ] Test scheduled, replay, backfill and lock-held runs end to end.
+- [x] Return a structured result from the ingestion Lambda and raise `IngestionLockHeld` instead of returning 409.
+- [x] Run the lookback only on the final catch-up loop.
+- [x] Add a backfill mode that fetches a date range without moving the watermark.
+- [x] Set Glue `MaxConcurrentRuns = 1`.
+- [x] Build the Step Functions state machine with the pipeline lock, catch-up loop and Silver gate.
+- [x] Point the daily EventBridge rule at the state machine instead of the Lambda.
+- [x] Add SNS failure notification and an `ExecutionsFailed` alarm.
+- [x] Test scheduled, replay and failure runs end to end on AWS.
 
-**Key Files:** `docs/p3_orchestration_design.md`.
+#### Follow-ups
+
+- [ ] Run a successful backfill on AWS before P6.1 depends on it. So far only the reversed-dates failure path has run there; the success path is covered by unit tests.
+- [ ] Pass `--PIPELINE_RUN_ID` to the Glue job, so a Silver run can be traced to its execution.
+- [ ] EventBridge names scheduled executions with a generated ID, not `scheduled-<run_date>` as the design proposed, so duplicate-name protection doesn't apply. The pipeline lock still prevents overlap.
+- [ ] Exercise a real lock conflict and a real Glue failure on AWS. Both are covered by `test-state` and unit tests.
+
+---
+
+### Final Outcome
+
+**P3 — Pipeline Orchestration: COMPLETE ✅**
+
+A Step Functions workflow runs every day at 00:00 UTC: pipeline lock, up to 5 ingestion attempts, lookback, Silver only when Bronze changed, then lock release, with SNS alerts on failure.
+
+**Scheduled runs (checked 2026-12-21):** daily since 2026-11-10, 40 succeeded and 2 failed. Both failures (2026-12-08 and 2026-12-20) were NYC Open Data API timeouts. The lock was released, an alert was sent, and the next day's run caught up from the watermark.
+
+**Key Technologies:** AWS Step Functions, Amazon EventBridge, AWS Lambda, AWS Glue, Amazon DynamoDB, Amazon SNS, Amazon SQS, Amazon CloudWatch.
+
+**Key Files:** `infra/infra/infra_stack.py`, `ingestion/lambda_handler.py`, `ingestion/lookback_collisions.py`, `docs/p3_orchestration_design.md`, README [AWS test results](../README.md#aws-test-results).
+
+**Next Phase:** P4 — Gold Layer and SQL Analysis.
+
+---
+
+## P4 — Gold Layer & SQL Analysis Checklist
+
+**Status: ✅ Complete**
+
+### Checklist
+
+#### Warehouse
+
+- [x] Provision Redshift Serverless (4 RPU base and max) with CDK, reachable only from listed developer CIDRs.
+- [x] Keep the admin password in Secrets Manager and create a dedicated `dbt_user`.
+- [x] Read Silver through a Redshift Spectrum external schema on the Glue catalog.
+- [x] Turn the public endpoint off by default (`-c redshift_public=true` for a dbt session).
+
+#### dbt Models
+
+- [x] Scaffold the dbt project and Redshift profile.
+- [x] Staging: `stg_collisions`, a late-binding view over Silver.
+- [x] Gold star schema: `fact_collision`, `dim_time`, `dim_location` (H3 res 9), `dim_factor` and `bridge_collision_factor`.
+- [x] Marts: temporal, hotspots, severity and contributing factors.
+- [x] Describe every model's grain, keys and caveats.
+
+#### Testing & Verification
+
+- [x] 19 data tests: not-null and unique keys on the source, staging and every Gold table, and four relationship tests between the fact, the bridge and the dimensions.
+- [x] `dbt build` on Redshift: 29 of 29 passed (2026-12-21).
+- [x] Reconcile the marts against `fact_collision` by hand: row counts, injuries, deaths and severity shares.
+
+#### Analysis
+
+- [x] Answer the four domain questions, with queries in `dbt/nyc_collision_analytics/analyses/`.
+- [x] Write up findings and materialization notes in `docs/p4_sql_findings.md`.
+
+#### Follow-ups
+
+- [ ] Add mart tests: totals match `fact_collision`, counts are never negative, severity shares sum to 100.
+- [ ] Treat `Does Not Apply` and `Unspecified` as placeholders in `mart_collision_factors`, and update its comment.
+- [ ] Rebuild Gold after the daily pipeline. Today `dbt build` is run by hand.
+
+---
+
+### Final Outcome
+
+**P4 — Gold Layer & SQL Analysis: COMPLETE ✅**
+
+Silver now feeds a tested Redshift star schema and four analytical marts, built with dbt.
+
+**Latest Build:** 18,598 collisions (2026-10-01 to 2026-12-17) at every layer. `dbt build` passed 29 of 29.
+
+**Headline findings:** collisions peak at 17:00, but night has the most deaths (16 of 40). Unsafe speed kills at 11 times the rate of driver inattention. Pedestrians account for 17 of the 40 deaths. At H3 res 9, 11 weeks of data are too sparse to rank single cells, so P6 should roll up to res 8 or wait for backfilled history.
+
+**Key Technologies:** Amazon Redshift Serverless, Redshift Spectrum, dbt (dbt-redshift), AWS Glue Data Catalog, H3.
+
+**Key Files:** `dbt/nyc_collision_analytics/models/`, `dbt/nyc_collision_analytics/analyses/`, `docs/p4_sql_findings.md`, `dbt/setup/01_dbt_user.sql`.
+
+**Next Phase:** P6 — Collision risk modelling on the Gold tables.
