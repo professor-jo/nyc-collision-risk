@@ -220,11 +220,38 @@ def test_backfill_normalizes_dates_and_uses_its_own_prefix():
 
     start, end = "2026-10-01T00:00:00.000", "2026-10-15T00:00:00.000"
     assert result == {"bronze_changed": True}
-    mock_fetch.assert_called_once_with(start, end, context=None)
+    mock_fetch.assert_called_once_with(
+        start, end, context=None, batch_size=1000
+    )
     mock_upload.assert_called_once_with(
         records, start, end, prefix="collisions/backfill"
     )
     mock_watermark.assert_not_called()
+
+
+def test_backfill_requests_1000_records_per_page_and_stops_on_a_short_page():
+    full_page = make_batch(0, 1000, crash_date="2023-01-05T00:00:00.000")
+    short_page = make_batch(1000, 3, crash_date="2023-01-20T00:00:00.000")
+
+    with (
+        patch.object(ingest_collisions, "create_session") as mock_create_session,
+        patch.object(
+            lookback_collisions,
+            "upload_lookback_to_s3",
+            return_value=True,
+        ) as mock_upload,
+    ):
+        mock_get = mock_create_session.return_value.get
+        mock_get.return_value.json.side_effect = [full_page, short_page]
+
+        result = lookback_collisions.run_backfill("2023-01-01", "2023-02-01")
+
+    limits = [c.kwargs["params"]["$limit"] for c in mock_get.call_args_list]
+
+    # Two calls: the short page ends the backfill without a third request.
+    assert limits == [1000, 1000]
+    assert result == {"bronze_changed": True}
+    assert mock_upload.call_args.args[0] == full_page + short_page
 
 
 def test_incomplete_backfill_raises_and_uploads_nothing():

@@ -9,6 +9,11 @@ API_URL ="https://data.cityofnewyork.us/resource/h9gi-nx95.json"
 # Number of records requested per API call.
 BATCH_SIZE = 100
 
+# Records per API call for backfills. Each call takes a few seconds
+# whatever its size, so a month of history needs bigger pages to fit in
+# one Lambda run. Daily ingestion keeps BATCH_SIZE.
+BACKFILL_BATCH_SIZE = 1000
+
 # Maximum time spent ingesting during one Lambda execution.
 MAX_INGESTION_SECONDS = 240
 

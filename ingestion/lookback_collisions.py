@@ -17,7 +17,7 @@ documents which row to keep.
 '''
 
 from datetime import datetime, timedelta, timezone
-from ingestion.config import BATCH_SIZE, LOOKBACK_DAYS
+from ingestion.config import BACKFILL_BATCH_SIZE, BATCH_SIZE, LOOKBACK_DAYS
 from ingestion.checkpoint import load_watermark
 from ingestion.ingest_collisions import fetch_records, validate_records
 import boto3
@@ -68,7 +68,7 @@ def calculate_lookback_end(last_crash_date):
 
 
 
-def fetch_lookback_records(start_date, end_date, context=None):
+def fetch_lookback_records(start_date, end_date, context=None, batch_size=BATCH_SIZE):
     """
     Fetch all collisions within a date range, one batch at a time.
 
@@ -98,7 +98,7 @@ def fetch_lookback_records(start_date, end_date, context=None):
                 )
                 return all_records, False
 
-        records = fetch_records(position, end_date=end_date)
+        records = fetch_records(position, end_date=end_date, limit=batch_size)
 
         if not records:
             break
@@ -106,7 +106,7 @@ def fetch_lookback_records(start_date, end_date, context=None):
         position = validate_records(records, position)
         all_records.extend(records)
 
-        if len(records) < BATCH_SIZE:
+        if len(records) < batch_size:
             break
 
     return all_records, True
@@ -264,6 +264,7 @@ def run_backfill(start_date, end_date, context=None):
         start_text,
         end_text,
         context=context,
+        batch_size=BACKFILL_BATCH_SIZE,
     )
 
     print(f"Backfill window: {start_text} to {end_text}")

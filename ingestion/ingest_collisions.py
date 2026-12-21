@@ -45,11 +45,12 @@ BUCKET_NAME = os.environ["BRONZE_BUCKET"]
 
 
 
-def fetch_records(watermark, end_date=None):
+def fetch_records(watermark, end_date=None, limit=BATCH_SIZE):
     """Fetch the next batch of collision records after the watermark.
 
     Input:  watermark: tuple[str, str]
             end_date: str | None -> only return crash dates before this one
+            limit: int -> records per API call
     Output: list[dict]
     """
     session = create_session()
@@ -68,7 +69,7 @@ def fetch_records(watermark, end_date=None):
     params = {
         "$where": where,
         "$order": "crash_date ASC, collision_id ASC",
-        "$limit": BATCH_SIZE,
+        "$limit": limit,
     }
 
     response = session.get(
