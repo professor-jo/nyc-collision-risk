@@ -1001,6 +1001,61 @@ class InfraStack(Stack):
             )
 
         # ------------------------------------------------------------
+        # P6.1 — Weather ingestion
+        # ------------------------------------------------------------
+
+        # Fetches hourly weather for the five boroughs into Bronze. It
+        # shares lambda_package/ with the collision Lambda, since the
+        # package holds the whole ingestion/ folder.
+        weather_lambda = lambda_.Function(
+            self,
+            "WeatherIngestionLambda",
+            log_retention=logs.RetentionDays.ONE_WEEK,
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            code=lambda_.Code.from_asset(str(LAMBDA_PACKAGE_DIR)),
+            handler="ingestion.weather.weather_handler.lambda_handler",
+            timeout=Duration.minutes(5),
+            memory_size=256,
+            environment={
+                "BRONZE_BUCKET": bronze_bucket.bucket_name,
+            },
+        )
+
+        # Write-only, and only under weather/. Each run overwrites its
+        # files, so it never needs to read Bronze.
+        bronze_bucket.grant_put(weather_lambda, "weather/*")
+
+        # 01:00 UTC, an hour after the collision pipeline starts.
+        weather_rule = events.Rule(
+            self,
+            "DailyWeatherIngestion",
+            schedule=events.Schedule.cron(minute="0", hour="1"),
+            description="Re-fetch the last 10 days of NYC weather daily at 01:00 UTC",
+        )
+        weather_rule.add_target(
+            targets.LambdaFunction(
+                weather_lambda,
+                event=events.RuleTargetInput.from_object({"mode": "daily"}),
+                retry_attempts=2,
+            )
+        )
+
+        weather_error_alarm = cloudwatch.Alarm(
+            self,
+            "WeatherIngestionErrorAlarm",
+            metric=weather_lambda.metric_errors(period=Duration.minutes(5)),
+            threshold=1,
+            evaluation_periods=1,
+            alarm_description="NYC weather ingestion Lambda failed",
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+        weather_error_alarm.add_alarm_action(cw_actions.SnsAction(alert_topic))
+
+        for construct in (weather_lambda, weather_rule, weather_error_alarm):
+            Tags.of(construct).add("project", "nyc-risk")
+            Tags.of(construct).add("sp", "SP6")
+
+        # ------------------------------------------------------------
         # P3 — Daily schedule
         # ------------------------------------------------------------
 

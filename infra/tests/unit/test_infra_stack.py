@@ -467,9 +467,11 @@ def test_worst_case_runtime_fits_the_execution_timeout(template):
     lambda_seconds = next(
         f["Properties"]["Timeout"]
         for f in functions.values()
-        if "lambda_handler" in f["Properties"].get("Handler", "")
+        if f["Properties"].get("Handler") == "ingestion.lambda_handler.lambda_handler"
     )
-    jobs = template.find_resources("AWS::Glue::Job")
+    jobs = template.find_resources("AWS::Glue::Job", {
+        "Properties": {"Name": "nyc-collision-silver-etl"},
+    })
     glue_seconds = next(iter(jobs.values()))["Properties"]["Timeout"] * 60
 
     retry = definition["States"]["RunSilverJob"]["Retry"][0]
@@ -612,7 +614,9 @@ def test_glue_job_allows_one_concurrent_run(template):
 
 
 def test_schedule_starts_only_the_state_machine(template):
-    rules = template.find_resources("AWS::Events::Rule")
+    rules = template.find_resources("AWS::Events::Rule", {
+        "Properties": {"ScheduleExpression": "cron(0 0 * * ? *)"},
+    })
     assert len(rules) == 1
     rule = next(iter(rules.values()))["Properties"]
 
@@ -631,7 +635,10 @@ def test_eventbridge_can_no_longer_invoke_the_lambda(template):
         "Properties": {"Principal": "events.amazonaws.com"},
     })
 
-    assert permissions == {}
+    # Only the weather Lambda is invoked by EventBridge.
+    for permission in permissions.values():
+        target = permission["Properties"]["FunctionName"]["Fn::GetAtt"][0]
+        assert target.startswith("WeatherIngestionLambda")
 
 
 def test_undelivered_schedule_events_raise_an_alarm(template):
@@ -846,3 +853,72 @@ def test_redshift_public_flag_opens_the_endpoint_for_dbt():
 def test_redshift_public_flag_rejects_unknown_values():
     with pytest.raises(ValueError, match="redshift_public"):
         workgroup_public_flag({"redshift_public": "maybe"})
+
+
+# ---- P6.1 weather ingestion ---------------------------------------------
+
+def weather_function(template):
+    functions = template.find_resources("AWS::Lambda::Function", {
+        "Properties": {
+            "Handler": "ingestion.weather.weather_handler.lambda_handler",
+        },
+    })
+    assert len(functions) == 1
+    return next(iter(functions.items()))
+
+
+def test_weather_lambda_writes_bronze_weather_only(template):
+    logical_id, function = weather_function(template)
+    role_id = function["Properties"]["Role"]["Fn::GetAtt"][0]
+
+    policies = template.find_resources("AWS::IAM::Policy", {
+        "Properties": {"Roles": [{"Ref": role_id}]},
+    })
+    statements = [
+        s
+        for p in policies.values()
+        for s in p["Properties"]["PolicyDocument"]["Statement"]
+    ]
+    s3_statements = [
+        s for s in statements
+        if any(str(a).startswith("s3:") for a in
+               (s["Action"] if isinstance(s["Action"], list) else [s["Action"]]))
+    ]
+
+    assert len(s3_statements) == 1
+    actions = s3_statements[0]["Action"]
+    actions = actions if isinstance(actions, list) else [actions]
+    assert not any(a.startswith(("s3:Get", "s3:List", "s3:Delete")) for a in actions)
+    resource = json.dumps(s3_statements[0]["Resource"])
+    assert "/weather/*" in resource
+
+
+def test_weather_runs_daily_at_one_utc(template):
+    logical_id, _ = weather_function(template)
+    rules = template.find_resources("AWS::Events::Rule", {
+        "Properties": {"ScheduleExpression": "cron(0 1 * * ? *)"},
+    })
+    assert len(rules) == 1
+    target = next(iter(rules.values()))["Properties"]["Targets"][0]
+
+    assert target["Arn"]["Fn::GetAtt"][0] == logical_id
+    assert json.loads(target["Input"]) == {"mode": "daily"}
+
+
+def test_weather_errors_email_the_alert_topic(template):
+    logical_id, _ = weather_function(template)
+    alarms = template.find_resources("AWS::CloudWatch::Alarm", {
+        "Properties": {
+            "MetricName": "Errors",
+            "Dimensions": [{"Name": "FunctionName", "Value": {"Ref": logical_id}}],
+        },
+    })
+    assert len(alarms) == 1
+    actions = json.dumps(next(iter(alarms.values()))["Properties"]["AlarmActions"])
+    assert "IngestionAlertTopic" in actions
+
+
+def test_weather_lambda_is_tagged_sp6(template):
+    _, function = weather_function(template)
+
+    assert {"Key": "sp", "Value": "SP6"} in function["Properties"]["Tags"]
