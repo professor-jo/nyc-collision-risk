@@ -8,6 +8,7 @@
 | P3: Pipeline Orchestration | Run ingestion and Silver as one scheduled, safe pipeline | ✅ Complete |
 | P4: Gold Layer & SQL Analysis | Model Silver as a star schema in Redshift and answer the four analysis questions | ✅ Complete |
 | P5: Streaming | Live traffic and weather through Kinesis | 🟡 In progress (not yet tracked here) |
+| P6: Collision Risk Model | Predict the chance of a crash per H3 res-8 cell and hour | 🟡 In progress |
 
 `infra/infra/infra_stack.py` holds P0–P4 in one CDK stack. P5 lives in `infra/infra/streaming_stack.py`.
 
@@ -301,3 +302,30 @@ Silver now feeds a tested Redshift star schema and four analytical marts, built 
 **Key Files:** `dbt/nyc_collision_analytics/models/`, `dbt/nyc_collision_analytics/analyses/`, `docs/p4_sql_findings.md`, `dbt/setup/01_dbt_user.sql`.
 
 **Next Phase:** P6 — Collision risk modelling on the Gold tables.
+
+---
+
+## P6 — Collision Risk Model Checklist
+
+**Status: 🟡 In progress**
+
+### Checklist
+
+#### P6.1 Label, History, Weather and Budget
+
+- [x] Decide the label: whether an H3 res-8 cell has at least one crash in an hour. At res 8, 0.84% of cell-hours have a crash (1,141 cells × 34,465 hours); at res 9 it's 0.15%, too sparse to learn from.
+- [x] Backfill collision history from 2023-01 to 2026-09 with 1,000-record pages. Silver holds 354,861 rows with no duplicate `collision_id`s.
+- [x] Ingest hourly Open-Meteo weather (UTC) for five borough points into Bronze with a daily Lambda and a yearly backfill, and publish `silver_weather_hourly` in New York local time with Glue Data Quality gating the write. Each borough has 34,868 local hours, with the 4 November fall-back hours merged. 100% of crashes from 2023-01-01 to 2026-12-15 match a weather hour.
+- [x] Create the `nyc-risk-sp6` budget: $10 a month on SageMaker, email at 80%.
+
+#### P6.2 Training Table
+
+- [x] Build `int_cell_hour_spine`: every cell × every hour from 2023-01-01 up to 2026-12-01, crash or not. 1,140 cells × 34,316 hours = 39,120,240 rows, holding all 330,513 crashes in the window; 0.833% positive.
+- [x] Build `ml_cell_hour_features`: 7- and 28-day crash counts ending a week before the predicted hour, a 52-week same-hour-of-week crash rate, calendar fields and Manhattan weather. 28,970,820 rows from 2024-01-07 00:00 to 2026-11-30 23:00, 0.817% positive, no null history or weather. Built in about 1 minute; `assert_spine_complete` and `assert_no_future_leakage` pass.
+- [ ] Sample the "no crash" rows for training and export the table to S3 as Parquet.
+
+#### Limitations
+
+- Training uses observed weather, but live scoring will use a forecast, so the model will see noisier weather in production than in training.
+- One Manhattan grid point stands in for citywide weather.
+
