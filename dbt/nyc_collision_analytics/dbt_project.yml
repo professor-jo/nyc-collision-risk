@@ -45,3 +45,13 @@ models:
     marts:
       +materialized: view
       +schema: marts
+
+    ml:
+      +materialized: table
+      +schema: ml
+
+# P6 training window. ml_end is excluded: recent crashes are still being
+# filed, so a missing crash would look like a false "no crash".
+vars:
+  ml_start: '2023-01-01'
+  ml_end: '2026-12-01'

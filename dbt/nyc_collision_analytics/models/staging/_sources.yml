@@ -14,3 +14,10 @@ sources:
             data_tests:
               - not_null
               - unique
+
+      - name: silver_weather_hourly
+        description: "Hourly Open-Meteo weather per borough in New York local time, written to Iceberg by the weather Silver Glue job."
+        columns:
+          - name: local_hour
+            data_tests:
+              - not_null
