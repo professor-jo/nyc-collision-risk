@@ -222,7 +222,8 @@ Built and deployed an AWS Glue PySpark ETL pipeline that transforms raw NYC coll
 
 #### Follow-ups
 
-- [ ] Run a successful backfill on AWS before P6.1 depends on it. So far only the reversed-dates failure path has run there; the success path is covered by unit tests.
+- [x] Run a successful backfill on AWS before P6.1 depends on it. So far only the reversed-dates failure path has run there; the success path is covered by unit tests.
+  - 2026-12-22: the 2023-01 to 2026-09 backfill ran with 1,000-record pages, followed by a replay to rebuild Silver. Silver holds 354,861 rows with 0 duplicate `collision_id`s, and every month from 2023-01 to 2026-12 is present.
 - [ ] Pass `--PIPELINE_RUN_ID` to the Glue job, so a Silver run can be traced to its execution.
 - [ ] EventBridge names scheduled executions with a generated ID, not `scheduled-<run_date>` as the design proposed, so duplicate-name protection doesn't apply. The pipeline lock still prevents overlap.
 - [ ] Exercise a real lock conflict and a real Glue failure on AWS. Both are covered by `test-state` and unit tests.
