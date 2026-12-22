@@ -922,3 +922,17 @@ def test_weather_lambda_is_tagged_sp6(template):
     _, function = weather_function(template)
 
     assert {"Key": "sp", "Value": "SP6"} in function["Properties"]["Tags"]
+
+
+def test_weather_silver_job_runs_the_weather_script_with_iceberg(template):
+    jobs = template.find_resources("AWS::Glue::Job", {
+        "Properties": {"Name": "nyc-weather-silver-etl"},
+    })
+    assert len(jobs) == 1
+    job = next(iter(jobs.values()))["Properties"]
+
+    assert json.dumps(job["Command"]["ScriptLocation"]).endswith('glue/scripts/silver_weather.py"]]}')
+    assert job["DefaultArguments"]["--datalake-formats"] == "iceberg"
+    assert "glue_catalog" in json.dumps(job["DefaultArguments"]["--conf"])
+    assert job["ExecutionProperty"] == {"MaxConcurrentRuns": 1}
+    assert job["Tags"]["sp"] == "SP6"

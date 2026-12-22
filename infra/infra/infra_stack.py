@@ -277,6 +277,40 @@ class InfraStack(Stack):
         # Ensure the script is uploaded before the job is created
         silver_job.node.add_dependency(glue_script_deployment)
 
+        # P6.1: rebuilds silver_weather_hourly from Bronze weather/. Run
+        # on demand after a weather backfill, or before training.
+        weather_silver_job = glue.CfnJob(
+            self,
+            "SilverWeatherJob",
+            name="nyc-weather-silver-etl",
+            role=glue_role.role_arn,
+            command=glue.CfnJob.JobCommandProperty(
+                name="glueetl",
+                python_version="3",
+                script_location=(
+                    f"s3://{silver_bucket.bucket_name}/"
+                    "glue/scripts/silver_weather.py"
+                ),
+            ),
+            glue_version="5.0",
+            worker_type="G.1X",
+            number_of_workers=2,
+            timeout=10,
+            max_retries=0,
+            execution_property=glue.CfnJob.ExecutionPropertyProperty(
+                max_concurrent_runs=1,
+            ),
+            default_arguments={
+                "--BRONZE_BUCKET": bronze_bucket.bucket_name,
+                "--SILVER_BUCKET": silver_bucket.bucket_name,
+                "--datalake-formats": "iceberg",
+                # Same Iceberg catalog settings as the collisions job.
+                "--conf": silver_job.default_arguments["--conf"],
+            },
+            tags={"project": "nyc-risk", "sp": "SP6"},
+        )
+        weather_silver_job.node.add_dependency(glue_script_deployment)
+
         # Read raw collision data from Bronze
         bronze_bucket.grant_read(glue_role)
 
